@@ -20,9 +20,21 @@ publish_s3() {
         --recursive --exclude '*' --include '*.phar' --only-show-errors
     aws --endpoint-url "$AWS_S3_ENDPOINT" s3 cp versions s3://composer/versions --only-show-errors
 
-    curl -fsS "https://api.cloudflare.com/client/v4/zones/$CF_CACHE_ZONE/purge_cache" \
+    # Purge by path so previously cached files without a cache tag are evicted too.
+    local prefix=artifacts.setup-php.com/composer/ delay
+    curl -fsS --retry 3 "https://api.cloudflare.com/client/v4/zones/$CF_CACHE_ZONE/purge_cache" \
         -H "Authorization: Bearer $CF_CACHE_KEY" -H "Content-Type: application/json" \
-        --data '{"tags":["composer-rolling"]}' | jq -e '.success == true'
+        --data "$(jq -cn --arg prefix "$prefix" '{prefixes: [$prefix]}')" | jq -e '.success == true'
+
+    for delay in 0 2 5 10; do
+        sleep "$delay"
+        if curl -fsSL --max-time 20 "https://${prefix}versions" | cmp -s - versions; then
+            echo "Verified the public Composer manifest"
+            return
+        fi
+    done
+    echo "Public Composer manifest does not match the uploaded release" >&2
+    return 1
 }
 
 publish_cloudsmith() {

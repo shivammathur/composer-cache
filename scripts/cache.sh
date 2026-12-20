@@ -1,115 +1,91 @@
 #!/usr/bin/env bash
-
-check_phar() {
-    phar=$1
-    echo "Checking $phar"
-    php -r "try {\$p=new Phar('$phar', 0);exit(0);} catch(Exception \$e) {exit(1);}"
-    if [ $? -eq 1 ]; then
-        echo "ERROR: Broken $phar found"
-        exit 1
-    else
-        php "$phar" -V
-    fi
-}
-
-fetch_phar_for_php_version() {
-    php_version=$1
-    channel=$2
-    installer=$3
-    php_version_semver="$php_version.99"
-    php_version_id=$(echo "${php_version_semver}" | awk 'BEGIN { FS = "."; } { printf "%d", ($1 * 100 + $2) * 100 + $3;}')
-    cp -f "$installer" "$installer-${php_version}"
-    sed -i -e "s/PHP_VERSION_ID/'$php_version_id'/g" -e "s/PHP_VERSION/'$php_version_semver'/g" "$installer-${php_version}"
-    php "$installer-${php_version}" --"${channel}" --install-dir="$(pwd)" --filename=composer-"${php_version}"-"${channel}".phar
-    check_phar composer-"${php_version}"-"${channel}".phar    
-}
-
-fetch_installer() {
-    installer=$1
-    EXPECTED_CHECKSUM="$(curl -sL https://composer.github.io/installer.sig)"
-    curl -o "$installer" -sL https://getcomposer.org/installer
-    ACTUAL_CHECKSUM="$(openssl dgst -sha384 "$installer" | cut -d ' ' -f 2)"
-    if [ "$EXPECTED_CHECKSUM" != "$ACTUAL_CHECKSUM" ]; then
-        echo 'ERROR: Invalid installer checksum'
-        exit 1
-    fi
-}
-
-clear_cf_cache() {
-    curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/$CF_CACHE_ZONE/purge_cache" \
-        -H "Authorization: Bearer $CF_CACHE_KEY" -H "Content-Type: application/json" \
-        --data '{"tags":["composer-rolling"]}'
-}
-
-upload_to_s3() {
-    for asset in "$@"; do
-        aws --endpoint-url $AWS_S3_ENDPOINT s3 cp "$asset" "s3://composer/$(basename "$asset")" --only-show-errors
-    done
-    clear_cf_cache
-}
-
-update_release() {
-    release=$1
-    release_notes_file=$2
-    assets=()
-    for asset in ./*.phar; do
-        assets+=("$asset")
-    done
-    assets+=("$release_notes_file")
-    echo "${assets[@]}"
-    if ! gh release view "$release"; then
-        gh release create "$release" "${assets[@]}"  -t "$release" -F "$release_notes_file"
-    else
-        gh release upload "$release" "${assets[@]}" --clobber
-        gh release edit "$release" --notes-file "$release_notes_file"
-    fi
-    upload_to_s3 "${assets[@]}"
-    echo "${assets[@]}" | xargs -n 1 -P 2 cds
-}
-
-check_manifest() {
-    manifest_file=$1
-    release=$2
-    curl -o "$manifest_file" -sSL https://getcomposer.org/versions
-    release_versions="$(curl -sSL https://github.com/"$GITHUB_REPOSITORY"/releases/latest/download/"$release")"
-    if [ "$FORCE" != 'true' ] && [ "$(cat "$manifest_file")" = "$release_versions" ]; then
-        echo "No new releases"
-        exit 0
-    fi
-}
-
-install_cloudsmith() {
-    pip3 install --upgrade cloudsmith-cli
-    sudo cp ./scripts/cds /usr/local/bin/cds
-    sudo sed -i "s|REPO|$GITHUB_REPOSITORY|" /usr/local/bin/cds
-    sudo chmod a+x /usr/local/bin/cds
-}
-
-install_awscli() {
-    if ! command -v aws >/dev/null 2>&1; then
-        pip3 install --upgrade awscli >/dev/null
-    fi
-}
+set -euo pipefail
 
 channels=(stable preview snapshot 1 2)
 php_versions=(5.3 5.4 5.5 5.6 7.0 7.1 7.2 7.3 7.4 8.0 8.1 8.2 8.3 8.4 8.5 8.6 8.7)
-release=versions
-manifest_file=versions
-installer=installer
 
+prepare() {
+    local status checksum versions version
+    mkdir -p sources
+    curl -fsSL --retry 3 https://getcomposer.org/versions -o sources/versions
+    if [[ ${FORCE:-false} != true ]]; then
+        status=$(curl -sSL --retry 3 -w '%{http_code}' -o published \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/versions/versions")
+        if [[ $status == 200 ]] && cmp -s sources/versions published; then
+            echo "No new releases"
+            return
+        elif [[ $status != 200 && $status != 404 ]]; then
+            echo "Could not check published manifest (HTTP $status)" >&2
+            return 1
+        fi
+    fi
 
-check_manifest "$manifest_file" "$release"
+    checksum=$(curl -fsSL --retry 3 https://composer.github.io/installer.sig)
+    curl -fsSL --retry 3 https://getcomposer.org/installer -o installer
+    echo "$checksum  installer" | sha384sum -c -
 
-for channel in "${channels[@]}"; do
-    curl -o composer-"$channel".phar -sSL https://getcomposer.org"$(jq -r ".\"$channel\"[].path" "$manifest_file" | head -n 1)"
-    check_phar composer-"$channel".phar
+    # Download each signed PHAR once, even when several channels share it.
+    versions=$(jq -er --args '[.[$ARGS.positional[]][].version] | unique[]' "${channels[@]}" < sources/versions)
+    while read -r version; do
+        if [[ $version =~ ^[a-f0-9]{40}$ ]]; then
+            php installer --snapshot --install-dir=sources --filename="$version.phar"
+            # The snapshot URL can move between fetching the manifest and the PHAR.
+            php "sources/$version.phar" --no-ansi -V | grep -F "$version"
+        else
+            php installer --version="$version" --install-dir=sources --filename="$version.phar"
+        fi
+        php -r "new Phar(\$argv[1]);" "sources/$version.phar"
+    done <<< "$versions"
 
-    fetch_installer "$installer"
-    for php_version in "${php_versions[@]}"; do
-        fetch_phar_for_php_version "$php_version" "$channel" "$installer"
+    echo "versions=$(jq -cn --args '$ARGS.positional' "${php_versions[@]}")" >> "$GITHUB_OUTPUT"
+}
+
+source_phar() {
+    local channel=$1 php_version=$2 php_id
+    # Match the installer's first compatible candidate for the whole PHP minor.
+    php_id=$((${php_version%.*} * 10000 + ${php_version#*.} * 100 + 99))
+    jq -er --arg channel "$channel" --argjson php "$php_id" \
+        'first(.[$channel][] | select(.["min-php"] <= $php) | "sources/\(.version).phar")' sources/versions
+}
+
+build() {
+    local php_version=$1 channel source phar
+    if [[ $(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;') != "$php_version" ]]; then
+        echo "Expected PHP $php_version" >&2
+        return 1
+    fi
+    mkdir -p dist
+    for channel in "${channels[@]}"; do
+        source=$(source_phar "$channel" "$php_version")
+        phar="dist/composer-$php_version-$channel.phar"
+        cp "$source" "$phar"
+        echo "Checking $phar"
+        php "$phar" --no-ansi -V
     done
-done
+}
 
-install_awscli
-install_cloudsmith
-update_release "$release" "$manifest_file"
+assemble() {
+    local channel php_version version source
+    cp sources/versions dist/versions
+    for channel in "${channels[@]}"; do
+        version=$(jq -er --arg channel "$channel" '.[$channel][0].version' sources/versions)
+        cp "sources/$version.phar" "dist/composer-$channel.phar"
+        for php_version in "${php_versions[@]}"; do
+            source=$(source_phar "$channel" "$php_version")
+            cmp "$source" "dist/composer-$php_version-$channel.phar"
+        done
+    done
+    local phars=(dist/*.phar)
+    if (( ${#phars[@]} != (${#php_versions[@]} + 1) * ${#channels[@]} )); then
+        echo "Unexpected PHARs in release" >&2
+        return 1
+    fi
+    sha256sum "${phars[@]}" dist/versions
+}
+
+case "$1" in
+    prepare) prepare ;;
+    build) build "$2" ;;
+    assemble) assemble ;;
+    *) exit 1 ;;
+esac
